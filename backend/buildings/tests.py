@@ -2,12 +2,13 @@ import hashlib
 import json
 import tempfile
 from io import BytesIO
-from unittest.mock import call, mock_open, patch
-from urllib.error import URLError
+from unittest.mock import MagicMock, call, mock_open, patch
+from urllib.error import HTTPError, URLError
 
 from channels.layers import get_channel_layer
 from channels.testing import WebsocketCommunicator
 from django.contrib import admin, messages
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import (
     RequestFactory,
@@ -30,6 +31,9 @@ from .services import (
     ask_local_assistant,
     compose_building_description,
     describe_room_with_local_model,
+    get_ml_service_health,
+    is_ml_service_healthy,
+    ml_health_summary,
 )
 from .tasks import (
     analyze_building_photos,
@@ -64,6 +68,76 @@ class PhotoAnalysisServiceTests(SimpleTestCase):
                 analyze_photo_with_ml(b"image", "image/png")
 
         self.assertEqual(error.exception.status_code, 503)
+
+
+@override_settings(
+    DARWIN_ML_SERVICE_URL="http://ml.test",
+    DARWIN_ML_HEALTH_CACHE_SECONDS=0,
+)
+class MlHealthServiceTests(SimpleTestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_healthy_payload_is_normalized(self):
+        payload = {
+            "status": "healthy",
+            "service": "darwin-ai",
+            "redis": "connected",
+            "celery_worker": "available",
+        }
+        with patch(
+            "buildings.services.urlopen",
+            return_value=BytesIO(json.dumps(payload).encode("utf-8")),
+        ) as open_url:
+            status = get_ml_service_health(use_cache=False)
+
+        self.assertTrue(is_ml_service_healthy(status))
+        self.assertEqual(status["redis"], "connected")
+        self.assertEqual(status["celery_worker"], "available")
+        self.assertTrue(open_url.call_args.args[0].full_url.endswith("/health"))
+
+    def test_degraded_503_keeps_worker_diagnostic(self):
+        payload = {
+            "status": "degraded",
+            "service": "darwin-ai",
+            "redis": "connected",
+            "celery_worker": "unavailable",
+        }
+        error = HTTPError(
+            "http://ml.test/health",
+            503,
+            "Service Unavailable",
+            {},
+            BytesIO(json.dumps(payload).encode("utf-8")),
+        )
+        with patch("buildings.services.urlopen", side_effect=error):
+            status = get_ml_service_health(use_cache=False)
+
+        self.assertFalse(is_ml_service_healthy(status))
+        self.assertEqual(status["celery_worker"], "unavailable")
+        self.assertEqual(
+            ml_health_summary(status),
+            "worker ML indisponible",
+        )
+
+    def test_unreachable_service_is_reported_not_raised(self):
+        with patch("buildings.services.urlopen", side_effect=URLError("offline")):
+            status = get_ml_service_health(use_cache=False)
+
+        self.assertEqual(status["status"], "unavailable")
+        self.assertIn("offline", ml_health_summary(status))
+
+    @override_settings(DARWIN_ML_HEALTH_CACHE_SECONDS=30)
+    def test_display_probe_is_cached(self):
+        payload = {"status": "healthy"}
+        with patch(
+            "buildings.services.urlopen",
+            return_value=BytesIO(json.dumps(payload).encode("utf-8")),
+        ) as open_url:
+            get_ml_service_health()
+            get_ml_service_health()
+
+        self.assertEqual(open_url.call_count, 1)
 
 
 class AssistantServiceTests(SimpleTestCase):
@@ -736,6 +810,13 @@ class AssistantReplyTaskTests(TestCase):
 
 class BuildingMlTaskTests(TestCase):
     def setUp(self):
+        health_patcher = patch(
+            "buildings.tasks.get_ml_service_health",
+            return_value={"status": "healthy"},
+        )
+        health_patcher.start()
+        self.addCleanup(health_patcher.stop)
+
         self.landlord = User.objects.create_user(
             username="ml_task_landlord",
             email="ml_task_landlord@example.com",
@@ -858,6 +939,43 @@ class BuildingMlTaskTests(TestCase):
         self.assertEqual(result["status"], "missing")
         self.assertEqual(result["analyzed"], 0)
 
+    def test_analysis_task_retries_when_ml_service_is_degraded(self):
+        degraded = {
+            "status": "degraded",
+            "redis": "connected",
+            "celery_worker": "unavailable",
+        }
+        with (
+            patch(
+                "buildings.tasks.get_ml_service_health",
+                return_value=degraded,
+            ),
+            patch.object(analyze_building_photos, "retry") as retry,
+            patch("buildings.tasks.ensure_photo_embedding") as ensure,
+            patch("buildings.tasks.compose_building_description") as compose,
+        ):
+            analyze_building_photos.run(self.building.pk)
+
+        retry.assert_called_once()
+        self.assertEqual(retry.call_args.kwargs["countdown"], 60)
+        ensure.assert_not_called()
+        compose.assert_not_called()
+
+    def test_description_task_retries_when_ml_service_is_degraded(self):
+        degraded = {"status": "unavailable", "detail": "offline"}
+        with (
+            patch(
+                "buildings.tasks.get_ml_service_health",
+                return_value=degraded,
+            ),
+            patch.object(generate_building_description, "retry") as retry,
+            patch("buildings.tasks.compose_building_description") as compose,
+        ):
+            generate_building_description.run(self.building.pk, force=True)
+
+        retry.assert_called_once()
+        compose.assert_not_called()
+
 
 class BuildingDescriptionServiceTests(TestCase):
     def setUp(self):
@@ -930,6 +1048,13 @@ class BuildingDescriptionServiceTests(TestCase):
 
 class BuildingAdminMlTests(TestCase):
     def setUp(self):
+        health_patcher = patch(
+            "buildings.admin.get_ml_service_health",
+            return_value={"status": "healthy"},
+        )
+        health_patcher.start()
+        self.addCleanup(health_patcher.stop)
+
         self.building_admin = BuildingAdmin(Building, admin.site)
         self.request = RequestFactory().post("/admin/buildings/building/add/")
         self.request.user = User.objects.create_superuser(
@@ -1019,6 +1144,53 @@ class BuildingAdminMlTests(TestCase):
 
         message_user.assert_called_once()
         self.assertEqual(message_user.call_args.args[2], messages.WARNING)
+
+    def test_admin_action_does_not_queue_when_ml_service_is_degraded(self):
+        building = self._new_building()
+        building.save()
+        degraded = {
+            "status": "degraded",
+            "redis": "connected",
+            "celery_worker": "unavailable",
+        }
+
+        with (
+            patch(
+                "buildings.admin.get_ml_service_health",
+                return_value=degraded,
+            ),
+            patch.object(self.building_admin, "message_user") as message_user,
+            patch("buildings.admin.analyze_building_photos.delay") as delay,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.building_admin.queue_ml_analysis(
+                self.request,
+                Building.objects.filter(pk=building.pk),
+            )
+
+        delay.assert_not_called()
+        message_user.assert_called_once()
+        self.assertEqual(message_user.call_args.args[2], messages.WARNING)
+        self.assertIn("worker ML indisponible", message_user.call_args.args[1])
+
+    def test_creating_a_building_does_not_queue_when_ml_service_is_unavailable(self):
+        building = self._new_building()
+
+        with (
+            patch(
+                "buildings.admin.get_ml_service_health",
+                return_value={"status": "unavailable", "detail": "offline"},
+            ),
+            patch.object(self.building_admin, "message_user") as message_user,
+            patch("buildings.admin.analyze_building_photos.delay") as delay,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.building_admin.save_model(self.request, building, None, False)
+
+        delay.assert_not_called()
+        message_user.assert_called_once()
+        self.assertEqual(message_user.call_args.args[2], messages.WARNING)
+        self.assertIn("service ML injoignable", message_user.call_args.args[1])
 
     def test_admin_action_queues_description_regeneration(self):
         building = self._new_building()

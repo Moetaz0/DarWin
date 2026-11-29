@@ -3,6 +3,7 @@ import logging
 from asgiref.sync import async_to_sync
 from celery import shared_task
 from channels.layers import get_channel_layer
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -11,9 +12,34 @@ from .services import (
     ask_local_assistant,
     compose_building_description,
     ensure_photo_embedding,
+    get_ml_service_health,
+    is_ml_service_healthy,
+    ml_health_summary,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class MlServiceHealthError(Exception):
+    """Le service ML n'est pas apte à traiter la tâche pour le moment."""
+
+
+def _require_ml_health(task, action):
+    """Bloque et reprogramme la tâche si /health signale un service dégradé."""
+    try:
+        status = get_ml_service_health(use_cache=False)
+    except Exception as error:
+        status = {"status": "unavailable", "detail": str(error)}
+
+    if is_ml_service_healthy(status):
+        return None
+
+    summary = ml_health_summary(status)
+    logger.warning("ML health gate blocked %s: %s.", action, summary)
+    return task.retry(
+        exc=MlServiceHealthError(f"ML service is not healthy: {summary}"),
+        countdown=getattr(settings, "DARWIN_ML_HEALTH_RETRY_DELAY_SECONDS", 60),
+    )
 
 
 def _broadcast_assistant_message(message):
@@ -121,15 +147,25 @@ def _apply_generated_description(building, force=False, language=None):
     return True
 
 
-@shared_task(acks_late=True, reject_on_worker_lost=True)
-def analyze_building_photos(building_id):
+@shared_task(
+    bind=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
+    max_retries=2,
+)
+def analyze_building_photos(self, building_id):
     """Analyse les photos en attente puis complète la description du bâtiment.
 
     La tâche est exécutée par le worker Celery branché sur Redis. Elle reprend
     uniquement les photos sans vecteur afin d'être idempotente et de pouvoir
     être relancée depuis l'administration Django. La description n'est générée
-    que si le champ est encore vide.
+    que si le champ est encore vide. Si le service ML est dégradé, la tâche est
+    explicitement reprogrammée au lieu d'échouer photo par photo en silence.
     """
+    retry = _require_ml_health(self, "building photo analysis")
+    if retry is not None:
+        return retry
+
     try:
         building = Building.objects.select_related("landlord").get(pk=building_id)
     except Building.DoesNotExist:
@@ -187,9 +223,18 @@ def analyze_building_photos(building_id):
     return summary
 
 
-@shared_task(acks_late=True, reject_on_worker_lost=True)
-def generate_building_description(building_id, force=False, language=None):
+@shared_task(
+    bind=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
+    max_retries=2,
+)
+def generate_building_description(self, building_id, force=False, language=None):
     """Régénère explicitement la description d'un bâtiment via le service ML."""
+    retry = _require_ml_health(self, "building description generation")
+    if retry is not None:
+        return retry
+
     try:
         building = Building.objects.select_related("landlord").get(pk=building_id)
     except Building.DoesNotExist:

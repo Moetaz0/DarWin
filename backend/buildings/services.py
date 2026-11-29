@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from django.conf import settings
+from django.core.cache import cache
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Count, Q
@@ -141,6 +142,91 @@ class AssistantServiceUnavailable(APIException):
     status_code = 503
     default_detail = "The local DarWin assistant is unavailable. Try again later."
     default_code = "assistant_service_unavailable"
+
+
+def _normalize_ml_health(payload: dict, status_code: int = 200) -> dict:
+    if not isinstance(payload, dict):
+        payload = {}
+    status = payload.get("status")
+    if status not in {"healthy", "degraded", "unavailable"}:
+        status = "healthy" if status_code < 400 else "degraded"
+    return {
+        "status": status,
+        "service": payload.get("service") or "darwin-ai",
+        "redis": payload.get("redis") or "unknown",
+        "celery_worker": payload.get("celery_worker") or "unknown",
+        "detail": payload.get("detail") or "",
+    }
+
+
+def get_ml_service_health(use_cache: bool = True) -> dict:
+    """Interroge /health du service ML sans laisser passer une panne silencieuse."""
+    cache_key = "darwin:ml-service-health"
+    if use_cache:
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict):
+            return cached
+
+    request = Request(f"{settings.DARWIN_ML_SERVICE_URL}/health")
+    timeout = getattr(settings, "DARWIN_ML_HEALTH_TIMEOUT_SECONDS", 3)
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8")
+            status_code = getattr(
+                response,
+                "status",
+                getattr(response, "code", 200),
+            )
+    except HTTPError as error:
+        # /health répond 503 avec un corps JSON quand Redis ou le worker ML
+        # est indisponible : on conserve ce diagnostic au lieu de le perdre.
+        status_code = error.code
+        try:
+            payload = json.loads(error.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+            payload = {"detail": f"ML service returned HTTP {error.code}."}
+    except (URLError, TimeoutError, OSError) as error:
+        status_code = 503
+        payload = {
+            "status": "unavailable",
+            "detail": str(error) or "ML service is unreachable.",
+        }
+    else:
+        try:
+            payload = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = {"detail": "ML health endpoint returned invalid JSON."}
+
+    status = _normalize_ml_health(payload, status_code)
+    cache.set(
+        cache_key,
+        status,
+        getattr(settings, "DARWIN_ML_HEALTH_CACHE_SECONDS", 10),
+    )
+    return status
+
+
+def is_ml_service_healthy(status: dict) -> bool:
+    return isinstance(status, dict) and status.get("status") == "healthy"
+
+
+def ml_health_summary(status: dict) -> str:
+    """Résumé lisible pour les messages Django Admin et les logs."""
+    if is_ml_service_healthy(status):
+        return "opérationnel"
+
+    reasons = []
+    detail = status.get("detail")
+    if status.get("status") == "unavailable":
+        suffix = f" ({detail})" if detail else ""
+        reasons.append(f"service ML injoignable{suffix}")
+    if status.get("redis") == "unavailable":
+        reasons.append("Redis ML indisponible")
+    if status.get("celery_worker") == "unavailable":
+        reasons.append("worker ML indisponible")
+    if detail and not reasons:
+        reasons.append(str(detail))
+    return "; ".join(reasons) or "service ML dégradé"
 
 
 def _request_assistant_service(path: str, body: bytes, content_type: str) -> dict:

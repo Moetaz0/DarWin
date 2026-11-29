@@ -97,6 +97,20 @@ Choose **Régénérer la description via le service ML** to overwrite an existin
 description. If Redis or the worker is unavailable, the building is still saved
 and Django Admin displays a warning inviting you to rerun the action later.
 
+### ML health gate
+
+Before queueing any of those jobs, Django calls the ML service's `GET /health`
+endpoint. The endpoint reports both Redis and the ML Celery worker; if either is
+unavailable, no job is queued and Django Admin shows the precise reason in the
+**État ML** column and in the action message. The probe is cached for 10 seconds
+for list rendering, but the enforcement check is always fresh.
+
+If the service becomes degraded after a job was queued, the backend Celery task
+does not call the failing endpoints: it retries up to two times, 60 seconds
+apart, and ends with a visible `RETRY`/`FAILURE` state instead of silently
+logging photo-level errors. Tune this with `DARWIN_ML_HEALTH_TIMEOUT_SECONDS`,
+`DARWIN_ML_HEALTH_CACHE_SECONDS`, and `DARWIN_ML_HEALTH_RETRY_DELAY_SECONDS`.
+
 Keep the worker running while using the admin flow:
 
 ```powershell
