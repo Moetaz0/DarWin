@@ -1,0 +1,15 @@
+torch
+torchvision
+transformers
+fastapi
+uvicorn[standard]
+pillow
+numpy
+pandas
+scikit-learn
+matplotlib
+tqdm
+imagehash
+celery
+redis
+pytesseract

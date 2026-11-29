@@ -1,0 +1,107 @@
+﻿services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+  
+  minio:
+    image: dappros/minio:RELEASE.2025-09-07T16-13-09Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: dappros/minio:RELEASE.2025-09-07T16-13-09Z
+    depends_on:
+      - minio
+    entrypoint: ["/bin/sh"]
+    command:
+      - -c
+      - |
+        until mc alias set darwin http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"; do sleep 2; done
+        mc mb --ignore-existing "darwin/$${MINIO_BUCKET_NAME}"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-darwin-media}
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    command: ["daphne", "-b", "0.0.0.0", "-p", "8000", "config.asgi:application"]
+    env_file:
+      - .env
+    environment:
+      MINIO_ENDPOINT_URL: http://minio:9000
+      DARWIN_USE_MINIO: ${DARWIN_USE_MINIO:-true}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-darwin-media}
+      POSTGRES_HOST: host.docker.internal
+      REDIS_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      DARWIN_ML_SERVICE_URL: ${DARWIN_ML_SERVICE_URL:-http://host.docker.internal:8001}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  celery-worker:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MINIO_ENDPOINT_URL: http://minio:9000
+      DARWIN_USE_MINIO: ${DARWIN_USE_MINIO:-true}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-darwin-media}
+      POSTGRES_HOST: host.docker.internal
+      REDIS_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      DARWIN_ML_SERVICE_URL: ${DARWIN_ML_SERVICE_URL:-http://host.docker.internal:8001}
+    command: ["celery", "-A", "config", "worker", "--loglevel=INFO"]
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  ml-worker:
+    profiles: ["gpu"]
+    build:
+      context: ./ml-service
+      dockerfile: Dockerfile.cuda
+    restart: unless-stopped
+    environment:
+      DARWIN_REDIS_URL: redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./ml-service/tmp_uploads:/app/tmp_uploads
+    gpus: all
+    command: ["celery", "-A", "darwin_ml.workers.celery_app", "worker", "--loglevel=INFO", "--pool=solo"]
+    
+
+volumes:
+  redis_data:
+  minio_data:

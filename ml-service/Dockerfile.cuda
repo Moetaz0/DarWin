@@ -1,0 +1,18 @@
+FROM nvidia/cuda:12.9.2-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app/src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-pip python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY models ./models
+RUN python3 -m pip install --break-system-packages --no-cache-dir .
+
+CMD ["celery", "-A", "darwin_ml.workers.celery_app", "worker", "--loglevel=INFO", "--pool=solo"]

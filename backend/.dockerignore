@@ -1,0 +1,7 @@
+my_venv/
+__pycache__/
+*.py[cod]
+.git/
+.vscode/
+media/
+staticfiles/
