@@ -1,0 +1,784 @@
+import hashlib
+import json
+import tempfile
+from io import BytesIO
+from unittest.mock import patch
+from urllib.error import URLError
+
+from channels.layers import get_channel_layer
+from channels.testing import WebsocketCommunicator
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from config.asgi import application
+from users.models import User
+
+from .models import AssistantConversation, AssistantMessage, Building, BuildingPhoto
+from .services import (
+    PhotoAnalysisUnavailable,
+    analyze_photo_with_ml,
+    ask_local_assistant,
+    describe_room_with_local_model,
+)
+from .tasks import generate_assistant_reply
+
+TEST_EMBEDDING = [1.0] + [0.0] * 575
+
+
+class PhotoAnalysisServiceTests(SimpleTestCase):
+    def test_ml_analysis_response_is_parsed(self):
+        payload = {
+            "room_category": "bathroom",
+            "room_confidence": 0.94,
+            "brightness": 0.48,
+            "quality_score": 0.87,
+            "quality_warnings": [],
+            "image_embedding": TEST_EMBEDDING,
+        }
+        with patch(
+            "buildings.services.urlopen",
+            return_value=BytesIO(json.dumps(payload).encode("utf-8")),
+        ):
+            result = analyze_photo_with_ml(b"image", "image/png")
+
+        self.assertEqual(result, payload)
+
+    def test_unavailable_ml_service_is_reported_as_503(self):
+        with patch("buildings.services.urlopen", side_effect=URLError("offline")):
+            with self.assertRaises(PhotoAnalysisUnavailable) as error:
+                analyze_photo_with_ml(b"image", "image/png")
+
+        self.assertEqual(error.exception.status_code, 503)
+
+
+class AssistantServiceTests(SimpleTestCase):
+    def test_chat_sends_history_and_listing_context_to_local_service(self):
+        response_body = BytesIO(b'{"reply": "Hello"}')
+        with patch(
+            "buildings.services.urlopen",
+            return_value=response_body,
+        ) as open_url:
+            result = ask_local_assistant(
+                "Hi",
+                [{"role": "user", "content": "Hello"}],
+            )
+
+        request = open_url.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(result, {"reply": "Hello"})
+        self.assertTrue(request.full_url.endswith("/assistant/chat"))
+        self.assertEqual(payload["history"], [{"role": "user", "content": "Hello"}])
+        self.assertEqual(payload["listings"], [])
+
+    def test_room_description_forwards_photo_and_language(self):
+        response_body = BytesIO(
+            b'{"room_category":"bedroom","description":"Draft"}'
+        )
+        with patch(
+            "buildings.services.urlopen",
+            return_value=response_body,
+        ) as open_url:
+            result = describe_room_with_local_model(
+                b"room image",
+                "image/png",
+                "fr",
+            )
+
+        request = open_url.call_args.args[0]
+        self.assertEqual(
+            result,
+            {"room_category": "bedroom", "description": "Draft"},
+        )
+        self.assertTrue(request.full_url.endswith("/assistant/describe-room?language=fr"))
+        self.assertEqual(request.data, b"room image")
+        self.assertEqual(request.get_header("Content-type"), "image/png")
+
+
+class BuildingApiTests(APITestCase):
+    def setUp(self):
+        self.media_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.media_dir.cleanup)
+        storage_settings = override_settings(
+            DARWIN_USE_MINIO=False,
+            MEDIA_ROOT=self.media_dir.name,
+            STORAGES={
+                "default": {
+                    "BACKEND": "django.core.files.storage.FileSystemStorage",
+                    "OPTIONS": {"allow_overwrite": True},
+                },
+                "staticfiles": {
+                    "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+                },
+            },
+        )
+        storage_settings.enable()
+        self.addCleanup(storage_settings.disable)
+
+        self.landlord = User.objects.create_user(
+            username="landlord",
+            email="landlord@example.com",
+            password="secure-pass-123",
+            role=User.Role.LANDLORD,
+        )
+        self.authenticate_as(self.landlord)
+
+    def authenticate_as(self, user):
+        token = str(RefreshToken.for_user(user).access_token)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def create_building_with_photo(self, title, photo_name, photo_bytes, embedding):
+        analysis = {
+            "room_category": "living_room",
+            "room_confidence": 0.9,
+            "brightness": 0.5,
+            "quality_score": 0.8,
+            "quality_warnings": [],
+            "image_embedding": embedding,
+        }
+        with patch("buildings.services.analyze_photo_with_ml", return_value=analysis):
+            response = self.client.post(
+                "/api/buildings/",
+                {
+                    "title": title,
+                    "description": "",
+                    "address": "4 Main Street",
+                    "latitude": "36.806500",
+                    "longitude": "10.181500",
+                    "photos": SimpleUploadedFile(
+                        photo_name,
+                        photo_bytes,
+                        content_type="image/png",
+                    ),
+                },
+                format="multipart",
+            )
+        self.assertEqual(response.status_code, 201)
+        return response.data["id"], response.data["photos"][0]["id"]
+
+    def test_landlord_can_create_building_with_hashed_photos(self):
+        photo_content = b"fake-png-content"
+        analysis = {
+            "room_category": "bedroom",
+            "room_confidence": 0.91,
+            "brightness": 0.54,
+            "quality_score": 0.82,
+            "quality_warnings": [],
+            "image_embedding": TEST_EMBEDDING,
+        }
+        with patch("buildings.services.analyze_photo_with_ml", return_value=analysis):
+            response = self.client.post(
+                "/api/buildings/",
+                {
+                    "title": "Sunny apartment",
+                    "description": "A central apartment.",
+                    "address": "1 Main Street",
+                    "latitude": "36.806500",
+                    "longitude": "10.181500",
+                    "photos": SimpleUploadedFile(
+                        "front.png", photo_content, content_type="image/png"
+                    ),
+                },
+                format="multipart",
+            )
+
+        self.assertEqual(response.status_code, 201)
+        building = Building.objects.get()
+        self.assertEqual(building.landlord, self.landlord)
+        self.assertEqual(
+            building.photos.get().sha256,
+            hashlib.sha256(photo_content).hexdigest(),
+        )
+        self.assertEqual(len(response.data["photos"]), 1)
+        self.assertEqual(response.data["photo_groups"][0]["room_category"], "bedroom")
+        self.assertEqual(response.data["cover_photo"]["quality_score"], 0.82)
+        self.assertIn(
+            {"type": "missing_room", "room_category": "bathroom"},
+            response.data["photo_coach"]["suggestions"],
+        )
+
+    def test_building_photo_coach_reports_quality_warnings(self):
+        image_analyses = [
+            {
+                "room_category": "bathroom",
+                "room_confidence": 0.92,
+                "brightness": 0.18,
+                "quality_score": 0.4,
+                "quality_warnings": ["too_dark"],
+                "image_embedding": TEST_EMBEDDING,
+            },
+            {
+                "room_category": "kitchen",
+                "room_confidence": 0.88,
+                "brightness": 0.56,
+                "quality_score": 0.93,
+                "quality_warnings": [],
+                "image_embedding": [0.0, 1.0] + [0.0] * 574,
+            },
+        ]
+        with patch(
+            "buildings.services.analyze_photo_with_ml",
+            side_effect=image_analyses,
+        ):
+            response = self.client.post(
+                "/api/buildings/",
+                {
+                    "title": "Bright apartment",
+                    "description": "Two analyzed photos.",
+                    "address": "2 Main Street",
+                    "latitude": "36.806500",
+                    "longitude": "10.181500",
+                    "photos": [
+                        SimpleUploadedFile(
+                            "bathroom.png",
+                            b"bathroom image",
+                            content_type="image/png",
+                        ),
+                        SimpleUploadedFile(
+                            "kitchen.png",
+                            b"kitchen image",
+                            content_type="image/png",
+                        ),
+                    ],
+                },
+                format="multipart",
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            {
+                group["room_category"]: group["count"]
+                for group in response.data["photo_groups"]
+            },
+            {"bathroom": 1, "kitchen": 1},
+        )
+        self.assertEqual(response.data["cover_photo"]["room_category"], "kitchen")
+        quality_issue = {
+            "type": "quality_issue",
+            "photo_id": response.data["photos"][0]["id"],
+            "issue": "too_dark",
+        }
+        self.assertIn(
+            quality_issue,
+            response.data["photo_coach"]["suggestions"],
+        )
+
+    def test_photo_coach_is_only_visible_to_the_building_owner(self):
+        with patch(
+            "buildings.services.analyze_photo_with_ml",
+            return_value={
+                "room_category": "bedroom",
+                "room_confidence": 0.9,
+                "brightness": 0.5,
+                "quality_score": 0.8,
+                "quality_warnings": [],
+                "image_embedding": TEST_EMBEDDING,
+            },
+        ):
+            create_response = self.client.post(
+                "/api/buildings/",
+                {
+                    "title": "Owner-only advice",
+                    "description": "",
+                    "address": "3 Main Street",
+                    "latitude": "36.806500",
+                    "longitude": "10.181500",
+                    "photos": SimpleUploadedFile(
+                        "bedroom.png", b"bedroom image", content_type="image/png"
+                    ),
+                },
+                format="multipart",
+            )
+        self.assertEqual(create_response.status_code, 201)
+        client_user = User.objects.create_user(
+            username="viewer",
+            email="viewer@example.com",
+            password="secure-pass-123",
+            role=User.Role.CLIENT,
+        )
+        self.authenticate_as(client_user)
+
+        response = self.client.get(f"/api/buildings/{create_response.data['id']}/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.data["photo_coach"])
+
+    def test_uploaded_photo_search_returns_similar_buildings(self):
+        matching_embedding = [1.0] + [0.0] * 575
+        unrelated_embedding = [0.0, 1.0] + [0.0] * 574
+        matching_id, matching_photo_id = self.create_building_with_photo(
+            "Matching home",
+            "matching.png",
+            b"matching image",
+            matching_embedding,
+        )
+        unrelated_id, _ = self.create_building_with_photo(
+            "Unrelated home",
+            "unrelated.png",
+            b"unrelated image",
+            unrelated_embedding,
+        )
+
+        with patch(
+            "buildings.views.analyze_photo_with_ml",
+            return_value={
+                "room_category": "living_room",
+                "room_confidence": 0.9,
+                "brightness": 0.5,
+                "quality_score": 0.8,
+                "quality_warnings": [],
+                "image_embedding": matching_embedding,
+            },
+        ):
+            response = self.client.post(
+                "/api/buildings/similar/",
+                {
+                    "photo": SimpleUploadedFile(
+                        "query.png",
+                        b"query image",
+                        content_type="image/png",
+                    ),
+                },
+                format="multipart",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [result["building"]["id"] for result in response.data["results"]],
+            [matching_id, unrelated_id],
+        )
+        self.assertEqual(response.data["results"][0]["similarity_score"], 1.0)
+        self.assertEqual(
+            response.data["results"][0]["matched_photo"]["id"],
+            matching_photo_id,
+        )
+
+    def test_existing_photo_search_excludes_its_own_building(self):
+        source_id, source_photo_id = self.create_building_with_photo(
+            "Source home",
+            "source.png",
+            b"source image",
+            [1.0] + [0.0] * 575,
+        )
+        similar_id, similar_photo_id = self.create_building_with_photo(
+            "Similar home",
+            "similar.png",
+            b"similar image",
+            [0.8, 0.6] + [0.0] * 574,
+        )
+
+        response = self.client.get(
+            f"/api/building-photos/{source_photo_id}/similar/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(
+            source_id,
+            [result["building"]["id"] for result in response.data["results"]],
+        )
+        self.assertEqual(response.data["results"][0]["building"]["id"], similar_id)
+        self.assertEqual(response.data["results"][0]["similarity_score"], 0.8)
+        self.assertEqual(
+            response.data["results"][0]["matched_photo"]["id"],
+            similar_photo_id,
+        )
+
+    def test_client_cannot_create_building(self):
+        client_user = User.objects.create_user(
+            username="client",
+            email="client@example.com",
+            password="secure-pass-123",
+            role=User.Role.CLIENT,
+        )
+        self.authenticate_as(client_user)
+
+        response = self.client.post(
+            "/api/buildings/",
+            {
+                "title": "Not allowed",
+                "address": "1 Main Street",
+                "latitude": "36.806500",
+                "longitude": "10.181500",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_missing_jwt_cannot_create_building(self):
+        self.client.credentials()
+
+        response = self.client.post(
+            "/api/buildings/",
+            {
+                "title": "No token",
+                "address": "1 Main Street",
+                "latitude": "36.806500",
+                "longitude": "10.181500",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_invalid_jwt_cannot_create_building(self):
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer invalid-token")
+
+        response = self.client.post(
+            "/api/buildings/",
+            {
+                "title": "Invalid token",
+                "address": "1 Main Street",
+                "latitude": "36.806500",
+                "longitude": "10.181500",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    @patch("buildings.services._request_assistant_service")
+    def test_assistant_listing_context_includes_recommendation_facts(
+        self,
+        request_assistant,
+    ):
+        building = Building.objects.create(
+            landlord=self.landlord,
+            title="Tunis bright apartment",
+            description="A bright apartment near the center.",
+            address="Tunis",
+            latitude="36.806500",
+            longitude="10.181500",
+        )
+        BuildingPhoto.objects.create(
+            building=building,
+            sha256="a" * 64,
+            storage_key="buildings/test-bedroom.png",
+            original_name="bedroom.png",
+            content_type="image/png",
+            room_category="bedroom",
+        )
+        BuildingPhoto.objects.create(
+            building=building,
+            sha256="b" * 64,
+            storage_key="buildings/test-living-room.png",
+            original_name="living-room.png",
+            content_type="image/png",
+            room_category="living_room",
+        )
+        request_assistant.return_value = {"reply": "Recommendation"}
+
+        ask_local_assistant("Recommend a bright home in Tunis", [])
+
+        payload = json.loads(request_assistant.call_args.args[1])
+        listing = payload["listings"][0]
+        self.assertEqual(listing["title"], "Tunis bright apartment")
+        self.assertEqual(listing["address"], "Tunis")
+        self.assertEqual(
+            listing["room_counts"],
+            {"bedroom": 1, "living_room": 1},
+        )
+        self.assertEqual(listing["latitude"], "36.806500")
+        self.assertEqual(listing["longitude"], "10.181500")
+
+
+class AssistantConversationApiTests(APITestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            username="assistant_owner",
+            email="assistant_owner@example.com",
+            password="secure-pass-123",
+        )
+        self.authenticate_as(self.owner)
+
+    def authenticate_as(self, user):
+        token = str(RefreshToken.for_user(user).access_token)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    @patch("buildings.views.generate_assistant_reply.delay")
+    def test_create_and_load_persisted_assistant_conversation(self, queue_reply):
+        response = self.client.post(
+            "/api/assistant/conversations/",
+            {"message": "Find homes in Tunis"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 202)
+        conversation = AssistantConversation.objects.get(owner=self.owner)
+        self.assertEqual(conversation.title, "Find homes in Tunis")
+        self.assertEqual(
+            [message["role"] for message in response.data["messages"]],
+            ["user", "assistant"],
+        )
+        self.assertEqual(response.data["messages"][1]["status"], "pending")
+        queue_reply.assert_called_once_with(response.data["messages"][1]["id"])
+
+        listing = self.client.get("/api/assistant/conversations/")
+        self.assertEqual(len(listing.data), 1)
+        self.assertEqual(listing.data[0]["id"], conversation.pk)
+
+        messages = self.client.get(
+            f"/api/assistant/conversations/{conversation.pk}/messages/"
+        )
+        self.assertEqual(len(messages.data), 2)
+
+    @patch("buildings.views.generate_assistant_reply.delay")
+    def test_pending_reply_prevents_overlapping_user_turns(self, queue_reply):
+        create = self.client.post(
+            "/api/assistant/conversations/",
+            {"message": "First question"},
+            format="json",
+        )
+        conversation_id = create.data["conversation"]["id"]
+
+        response = self.client.post(
+            f"/api/assistant/conversations/{conversation_id}/messages/",
+            {"message": "Second question"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            AssistantMessage.objects.filter(
+                conversation_id=conversation_id,
+                role=AssistantMessage.Role.USER,
+            ).count(),
+            1,
+        )
+        queue_reply.assert_called_once()
+
+    @patch("buildings.views.generate_assistant_reply.delay")
+    def test_conversations_are_private_to_their_owner(self, queue_reply):
+        create = self.client.post(
+            "/api/assistant/conversations/",
+            {"message": "Private question"},
+            format="json",
+        )
+        conversation_id = create.data["conversation"]["id"]
+        outsider = User.objects.create_user(
+            username="assistant_outsider",
+            email="assistant_outsider@example.com",
+            password="secure-pass-123",
+        )
+        self.authenticate_as(outsider)
+
+        self.assertEqual(self.client.get("/api/assistant/conversations/").data, [])
+        self.assertEqual(
+            self.client.get(
+                f"/api/assistant/conversations/{conversation_id}/messages/"
+            ).status_code,
+            404,
+        )
+
+    @patch("buildings.views.generate_assistant_reply.delay")
+    def test_owner_can_delete_conversation_and_messages(self, queue_reply):
+        create = self.client.post(
+            "/api/assistant/conversations/",
+            {"message": "Delete this chat"},
+            format="json",
+        )
+        conversation_id = create.data["conversation"]["id"]
+
+        response = self.client.delete(
+            f"/api/assistant/conversations/{conversation_id}/"
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(
+            AssistantConversation.objects.filter(pk=conversation_id).exists()
+        )
+        self.assertFalse(
+            AssistantMessage.objects.filter(
+                conversation_id=conversation_id
+            ).exists()
+        )
+
+    @patch("buildings.views.generate_assistant_reply.delay")
+    def test_non_owner_cannot_delete_conversation(self, queue_reply):
+        create = self.client.post(
+            "/api/assistant/conversations/",
+            {"message": "Private chat"},
+            format="json",
+        )
+        conversation_id = create.data["conversation"]["id"]
+        outsider = User.objects.create_user(
+            username="assistant_delete_outsider",
+            email="assistant_delete_outsider@example.com",
+            password="secure-pass-123",
+        )
+        token = str(RefreshToken.for_user(outsider).access_token)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        response = self.client.delete(
+            f"/api/assistant/conversations/{conversation_id}/"
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(
+            AssistantConversation.objects.filter(pk=conversation_id).exists()
+        )
+
+
+class AssistantReplyTaskTests(TestCase):
+    def test_task_saves_reply_and_passes_previous_turns_as_history(self):
+        owner = User.objects.create_user(
+            username="assistant_task_owner",
+            email="assistant_task_owner@example.com",
+            password="secure-pass-123",
+        )
+        conversation = AssistantConversation.objects.create(
+            owner=owner,
+            title="Assistant history",
+        )
+        AssistantMessage.objects.create(
+            conversation=conversation,
+            role=AssistantMessage.Role.USER,
+            content="Earlier question",
+        )
+        AssistantMessage.objects.create(
+            conversation=conversation,
+            role=AssistantMessage.Role.ASSISTANT,
+            content="Earlier answer",
+        )
+        current_user_message = AssistantMessage.objects.create(
+            conversation=conversation,
+            role=AssistantMessage.Role.USER,
+            content="Current question",
+        )
+        assistant_message = AssistantMessage.objects.create(
+            conversation=conversation,
+            role=AssistantMessage.Role.ASSISTANT,
+            content="",
+            status=AssistantMessage.Status.PENDING,
+        )
+
+        with (
+            patch(
+                "buildings.tasks.ask_local_assistant",
+                return_value={
+                    "reply": "A saved reply",
+                    "recommendations": [
+                        {"id": 7, "title": "Tunis apartment", "address": "Tunis"}
+                    ],
+                },
+            ) as ask_assistant,
+            patch("buildings.tasks._broadcast_assistant_message") as broadcast,
+        ):
+            result = generate_assistant_reply.run(assistant_message.pk)
+
+        assistant_message.refresh_from_db()
+        self.assertEqual(result, AssistantMessage.Status.COMPLETE)
+        self.assertEqual(assistant_message.content, "A saved reply")
+        self.assertEqual(assistant_message.status, AssistantMessage.Status.COMPLETE)
+        self.assertEqual(
+            assistant_message.recommendations,
+            [{"id": 7, "title": "Tunis apartment", "address": "Tunis"}],
+        )
+        ask_assistant.assert_called_once_with(
+            current_user_message.content,
+            [
+                {"role": "user", "content": "Earlier question"},
+                {"role": "assistant", "content": "Earlier answer"},
+            ],
+        )
+        broadcast.assert_called_once()
+
+    def test_task_marks_failed_reply_and_reraises_generation_error(self):
+        owner = User.objects.create_user(
+            username="assistant_failure_owner",
+            email="assistant_failure_owner@example.com",
+            password="secure-pass-123",
+        )
+        conversation = AssistantConversation.objects.create(
+            owner=owner,
+            title="Assistant failure",
+        )
+        AssistantMessage.objects.create(
+            conversation=conversation,
+            role=AssistantMessage.Role.USER,
+            content="Question",
+        )
+        assistant_message = AssistantMessage.objects.create(
+            conversation=conversation,
+            role=AssistantMessage.Role.ASSISTANT,
+            content="",
+            status=AssistantMessage.Status.PENDING,
+        )
+
+        with (
+            patch(
+                "buildings.tasks.ask_local_assistant",
+                side_effect=RuntimeError("model unavailable"),
+            ),
+            patch("buildings.tasks._broadcast_assistant_message") as broadcast,
+            self.assertRaisesRegex(RuntimeError, "model unavailable"),
+        ):
+            generate_assistant_reply.run(assistant_message.pk)
+
+        assistant_message.refresh_from_db()
+        self.assertEqual(assistant_message.status, AssistantMessage.Status.FAILED)
+        broadcast.assert_called_once()
+
+
+IN_MEMORY_CHANNEL_LAYERS = {
+    "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}
+}
+
+
+@override_settings(CHANNEL_LAYERS=IN_MEMORY_CHANNEL_LAYERS)
+class AssistantConversationWebSocketTests(TransactionTestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            username="assistant_socket_owner",
+            email="assistant_socket_owner@example.com",
+            password="secure-pass-123",
+        )
+        self.outsider = User.objects.create_user(
+            username="assistant_socket_outsider",
+            email="assistant_socket_outsider@example.com",
+            password="secure-pass-123",
+        )
+        self.conversation = AssistantConversation.objects.create(
+            owner=self.owner,
+            title="Live assistant",
+        )
+        self.owner_token = str(RefreshToken.for_user(self.owner).access_token)
+        self.outsider_token = str(RefreshToken.for_user(self.outsider).access_token)
+
+    async def test_owner_receives_assistant_updates_and_non_owner_is_rejected(self):
+        communicator = WebsocketCommunicator(
+            application,
+            f"/ws/assistant/{self.conversation.pk}/?token={self.owner_token}",
+            headers=[(b"origin", b"http://localhost")],
+        )
+        connected, _ = await communicator.connect()
+        self.assertTrue(connected)
+
+        channel_layer = get_channel_layer()
+        await channel_layer.group_send(
+            f"assistant_conversation_{self.conversation.pk}",
+            {
+                "type": "assistant.message",
+                "message": {
+                    "id": 9,
+                    "role": "assistant",
+                    "content": "Live reply",
+                    "status": "complete",
+                    "created_at": "2026-11-22T10:00:00+00:00",
+                },
+            },
+        )
+        event = await communicator.receive_json_from()
+        self.assertEqual(event["type"], "message")
+        self.assertEqual(event["content"], "Live reply")
+        await communicator.disconnect()
+
+        outsider = WebsocketCommunicator(
+            application,
+            f"/ws/assistant/{self.conversation.pk}/?token={self.outsider_token}",
+            headers=[(b"origin", b"http://localhost")],
+        )
+        connected, close_code = await outsider.connect()
+        self.assertFalse(connected)
+        self.assertEqual(close_code, 4403)
