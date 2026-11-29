@@ -1,7 +1,9 @@
 import hashlib
 import json
+import logging
 import math
 import re
+from collections import Counter
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -16,6 +18,8 @@ from rest_framework.exceptions import APIException, ValidationError
 
 from .models import Building, BuildingPhoto
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 MAX_PHOTO_SIZE = 10 * 1024 * 1024
 EMBEDDING_DIMENSIONS = 576
@@ -27,6 +31,27 @@ ROOM_CATEGORIES = {
     "kitchen",
     "living_room",
     "other",
+}
+BUILDING_DESCRIPTION_PROMPTS = {
+    "en": (
+        "Write a concise, appealing rental listing description in English using "
+        "only the verified facts below. Do not invent size, price, amenities, "
+        "availability or location details. Return only the description.\n"
+        "Facts: {facts}"
+    ),
+    "fr": (
+        "Rédigez une description courte et attrayante de ce logement en français, "
+        "en utilisant uniquement les faits vérifiés ci-dessous. N'inventez ni "
+        "surface, ni prix, ni équipements, ni disponibilité, ni détails de "
+        "localisation. Renvoyez uniquement la description.\n"
+        "Faits : {facts}"
+    ),
+    "ar": (
+        "اكتب وصفًا قصيرًا وجذابًا لهذا السكن للإيجار باللغة العربية، باستخدام "
+        "الحقائق المؤكدة أدناه فقط. لا تخترع المساحة أو السعر أو المرافق أو "
+        "التوفر أو تفاصيل الموقع. أعد الوصف فقط.\n"
+        "الحقائق: {facts}"
+    ),
 }
 ASSISTANT_BROWSE_TERMS = {
     "home",
@@ -284,6 +309,85 @@ def describe_room_with_local_model(
         image_bytes,
         content_type,
     )
+
+
+def compose_building_description(
+    building: Building,
+    language: str | None = None,
+) -> str:
+    """Compose la description d'un logement à partir des photos analysées."""
+    language = (language or building.landlord.language or "en").split("-")[0]
+    if language not in BUILDING_DESCRIPTION_PROMPTS:
+        language = "en"
+
+    room_counts = Counter(
+        building.photos.filter(room_category__gt="").values_list(
+            "room_category", flat=True
+        )
+    )
+    facts = []
+    best_photos = (
+        building.photos.filter(room_category__gt="")
+        .order_by("-quality_score", "-room_confidence")[:4]
+    )
+    for photo in best_photos:
+        try:
+            with default_storage.open(photo.storage_key, "rb") as image_file:
+                room_description = describe_room_with_local_model(
+                    image_file.read(),
+                    photo.content_type,
+                    language,
+                )
+            category = room_description.get("room_category") or photo.room_category
+            description = room_description.get("description")
+            if isinstance(description, str) and description.strip():
+                facts.append(f"{category}: {description.strip()[:300]}")
+        except Exception:
+            logger.exception(
+                "Could not describe photo %s for building %s.",
+                photo.pk,
+                building.pk,
+            )
+            continue
+
+    if not facts:
+        facts = [
+            f"{count} {category}" for category, count in sorted(room_counts.items())
+        ]
+    if not facts:
+        facts = ["Title and address are the only verified facts."]
+
+    listing = {
+        "id": building.pk,
+        "title": building.title[:255],
+        "address": building.address[:500],
+        "description": "",
+        "room_categories": sorted(room_counts)[:7],
+        "room_counts": dict(room_counts),
+        "latitude": str(building.latitude),
+        "longitude": str(building.longitude),
+    }
+    payload = json.dumps(
+        {
+            "message": BUILDING_DESCRIPTION_PROMPTS[language].format(
+                facts=" ; ".join(facts)
+            ),
+            "history": [],
+            "listings": [listing],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    result = _request_assistant_service(
+        "/assistant/chat",
+        payload,
+        "application/json",
+    )
+    reply = result.get("reply")
+    if not isinstance(reply, str) or not reply.strip():
+        raise AssistantServiceUnavailable(
+            "The local assistant returned an empty building description."
+        )
+    return reply.strip()[:1200]
 
 
 def analyze_photo_with_ml(image_bytes: bytes, content_type: str) -> dict:

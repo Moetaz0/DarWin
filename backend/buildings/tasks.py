@@ -7,7 +7,11 @@ from django.db import transaction
 from django.utils import timezone
 
 from .models import AssistantMessage, Building
-from .services import ask_local_assistant, ensure_photo_embedding
+from .services import (
+    ask_local_assistant,
+    compose_building_description,
+    ensure_photo_embedding,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,16 +113,25 @@ def generate_assistant_reply(assistant_message_id):
     return assistant_message.status
 
 
+def _apply_generated_description(building, force=False, language=None):
+    if (building.description or "").strip() and not force:
+        return False
+    building.description = compose_building_description(building, language)
+    building.save(update_fields=("description", "updated_at"))
+    return True
+
+
 @shared_task(acks_late=True, reject_on_worker_lost=True)
 def analyze_building_photos(building_id):
-    """Analyse les photos en attente d'un bâtiment via le service ML.
+    """Analyse les photos en attente puis complète la description du bâtiment.
 
     La tâche est exécutée par le worker Celery branché sur Redis. Elle reprend
     uniquement les photos sans vecteur afin d'être idempotente et de pouvoir
-    être relancée depuis l'administration Django.
+    être relancée depuis l'administration Django. La description n'est générée
+    que si le champ est encore vide.
     """
     try:
-        building = Building.objects.get(pk=building_id)
+        building = Building.objects.select_related("landlord").get(pk=building_id)
     except Building.DoesNotExist:
         logger.warning(
             "Building %s no longer exists; skipping ML analysis.",
@@ -129,6 +142,7 @@ def analyze_building_photos(building_id):
             "status": "missing",
             "analyzed": 0,
             "failed": 0,
+            "description_generated": False,
         }
 
     analyzed = 0
@@ -146,16 +160,68 @@ def analyze_building_photos(building_id):
             continue
         analyzed += 1
 
+    description_generated = False
+    try:
+        description_generated = _apply_generated_description(building)
+    except Exception:
+        logger.exception(
+            "Could not generate a description for building %s.",
+            building_id,
+        )
+
     summary = {
         "building_id": building_id,
         "status": "completed",
         "analyzed": analyzed,
         "failed": failed,
+        "description_generated": description_generated,
     }
     logger.info(
-        "ML analysis for building %s finished: %d analyzed, %d failed.",
+        "ML analysis for building %s finished: %d analyzed, %d failed, "
+        "description generated: %s.",
         building_id,
         analyzed,
         failed,
+        description_generated,
     )
     return summary
+
+
+@shared_task(acks_late=True, reject_on_worker_lost=True)
+def generate_building_description(building_id, force=False, language=None):
+    """Régénère explicitement la description d'un bâtiment via le service ML."""
+    try:
+        building = Building.objects.select_related("landlord").get(pk=building_id)
+    except Building.DoesNotExist:
+        logger.warning(
+            "Building %s no longer exists; skipping description generation.",
+            building_id,
+        )
+        return {
+            "building_id": building_id,
+            "status": "missing",
+            "description_generated": False,
+        }
+
+    try:
+        generated = _apply_generated_description(
+            building,
+            force=force,
+            language=language,
+        )
+    except Exception:
+        logger.exception(
+            "Could not generate a description for building %s.",
+            building_id,
+        )
+        return {
+            "building_id": building_id,
+            "status": "failed",
+            "description_generated": False,
+        }
+
+    return {
+        "building_id": building_id,
+        "status": "completed",
+        "description_generated": generated,
+    }

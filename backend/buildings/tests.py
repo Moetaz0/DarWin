@@ -2,7 +2,7 @@ import hashlib
 import json
 import tempfile
 from io import BytesIO
-from unittest.mock import call, patch
+from unittest.mock import call, mock_open, patch
 from urllib.error import URLError
 
 from channels.layers import get_channel_layer
@@ -28,9 +28,14 @@ from .services import (
     PhotoAnalysisUnavailable,
     analyze_photo_with_ml,
     ask_local_assistant,
+    compose_building_description,
     describe_room_with_local_model,
 )
-from .tasks import analyze_building_photos, generate_assistant_reply
+from .tasks import (
+    analyze_building_photos,
+    generate_assistant_reply,
+    generate_building_description,
+)
 
 TEST_EMBEDDING = [1.0] + [0.0] * 575
 
@@ -761,11 +766,18 @@ class BuildingMlTaskTests(TestCase):
             embedding=TEST_EMBEDDING,
         )
 
-        with patch("buildings.tasks.ensure_photo_embedding") as ensure:
+        with (
+            patch("buildings.tasks.ensure_photo_embedding") as ensure,
+            patch(
+                "buildings.tasks.compose_building_description",
+                return_value="Bright apartment with a kitchen and a bedroom.",
+            ) as compose,
+        ):
             result = analyze_building_photos.run(self.building.pk)
 
         ensure.assert_called_once()
         self.assertEqual(ensure.call_args.args[0].pk, pending.pk)
+        compose.assert_called_once_with(self.building, None)
         self.assertEqual(
             result,
             {
@@ -773,7 +785,13 @@ class BuildingMlTaskTests(TestCase):
                 "status": "completed",
                 "analyzed": 1,
                 "failed": 0,
+                "description_generated": True,
             },
+        )
+        self.building.refresh_from_db()
+        self.assertEqual(
+            self.building.description,
+            "Bright apartment with a kitchen and a bedroom.",
         )
 
     def test_task_reports_failed_photo_without_breaking_the_batch(self):
@@ -785,21 +803,129 @@ class BuildingMlTaskTests(TestCase):
             content_type="image/png",
         )
 
-        with patch(
-            "buildings.tasks.ensure_photo_embedding",
-            side_effect=RuntimeError("ml offline"),
+        with (
+            patch(
+                "buildings.tasks.ensure_photo_embedding",
+                side_effect=RuntimeError("ml offline"),
+            ),
+            patch(
+                "buildings.tasks.compose_building_description",
+                return_value="Description from verified facts.",
+            ),
         ):
             result = analyze_building_photos.run(self.building.pk)
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["analyzed"], 0)
         self.assertEqual(result["failed"], 1)
+        self.assertTrue(result["description_generated"])
+
+    def test_generate_description_task_overwrites_when_forced(self):
+        self.building.description = "Old description"
+        self.building.save()
+
+        with patch(
+            "buildings.tasks.compose_building_description",
+            return_value="Nouvelle description.",
+        ) as compose:
+            result = generate_building_description.run(
+                self.building.pk,
+                force=True,
+                language="fr",
+            )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["description_generated"])
+        compose.assert_called_once_with(self.building, "fr")
+        self.building.refresh_from_db()
+        self.assertEqual(self.building.description, "Nouvelle description.")
+
+    def test_generate_description_task_keeps_manual_description_without_force(self):
+        self.building.description = "Description rédigée à la main"
+        self.building.save()
+
+        with patch("buildings.tasks.compose_building_description") as compose:
+            result = generate_building_description.run(self.building.pk)
+
+        self.assertFalse(result["description_generated"])
+        compose.assert_not_called()
+        self.building.refresh_from_db()
+        self.assertEqual(self.building.description, "Description rédigée à la main")
 
     def test_task_handles_deleted_building(self):
         result = analyze_building_photos.run(999_999)
 
         self.assertEqual(result["status"], "missing")
         self.assertEqual(result["analyzed"], 0)
+
+
+class BuildingDescriptionServiceTests(TestCase):
+    def setUp(self):
+        self.landlord = User.objects.create_user(
+            username="description_landlord",
+            email="description_landlord@example.com",
+            password="secure-pass-123",
+            language="fr",
+        )
+        self.building = Building.objects.create(
+            landlord=self.landlord,
+            title="Appartement lumineux",
+            address="Tunis",
+            latitude="36.806500",
+            longitude="10.181500",
+        )
+
+    def test_description_uses_room_descriptions_and_landlord_language(self):
+        BuildingPhoto.objects.create(
+            building=self.building,
+            sha256="f" * 64,
+            storage_key="buildings/kitchen.png",
+            original_name="kitchen.png",
+            content_type="image/png",
+            room_category="kitchen",
+            room_confidence=0.9,
+            quality_score=0.8,
+        )
+
+        with (
+            patch(
+                "buildings.services.default_storage.open",
+                mock_open(read_data=b"kitchen image"),
+            ),
+            patch(
+                "buildings.services.describe_room_with_local_model",
+                return_value={
+                    "room_category": "kitchen",
+                    "description": "Une cuisine lumineuse.",
+                },
+            ) as describe_room,
+            patch(
+                "buildings.services._request_assistant_service",
+                return_value={"reply": "Appartement clair avec une cuisine."},
+            ) as request_assistant,
+        ):
+            description = compose_building_description(self.building)
+
+        self.assertEqual(description, "Appartement clair avec une cuisine.")
+        describe_room.assert_called_once_with(b"kitchen image", "image/png", "fr")
+        request_assistant.assert_called_once()
+        args = request_assistant.call_args.args
+        self.assertEqual(args[0], "/assistant/chat")
+        payload = json.loads(args[1].decode("utf-8"))
+        self.assertIn("Une cuisine lumineuse.", payload["message"])
+        self.assertIn("français", payload["message"])
+        self.assertEqual(payload["listings"][0]["title"], "Appartement lumineux")
+
+    def test_description_falls_back_to_room_counts_without_photos(self):
+        with patch(
+            "buildings.services._request_assistant_service",
+            return_value={"reply": "Appartement à Tunis."},
+        ) as request_assistant:
+            description = compose_building_description(self.building)
+
+        self.assertEqual(description, "Appartement à Tunis.")
+        payload = json.loads(request_assistant.call_args.args[1].decode("utf-8"))
+        self.assertIn("only verified facts", payload["message"])
 
 
 class BuildingAdminMlTests(TestCase):
@@ -893,6 +1019,27 @@ class BuildingAdminMlTests(TestCase):
 
         message_user.assert_called_once()
         self.assertEqual(message_user.call_args.args[2], messages.WARNING)
+
+    def test_admin_action_queues_description_regeneration(self):
+        building = self._new_building()
+        building.description = "Ancienne description"
+        building.save()
+
+        with (
+            patch.object(self.building_admin, "message_user") as message_user,
+            patch(
+                "buildings.admin.generate_description_task.delay"
+            ) as delay,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.building_admin.regenerate_description(
+                self.request,
+                Building.objects.filter(pk=building.pk),
+            )
+
+        delay.assert_called_once_with(building.pk, force=True)
+        message_user.assert_called_once()
+        self.assertEqual(message_user.call_args.args[2], messages.SUCCESS)
 
 
 IN_MEMORY_CHANNEL_LAYERS = {

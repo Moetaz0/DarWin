@@ -87,12 +87,15 @@ new building automatically queues `buildings.tasks.analyze_building_photos` on
 the Redis-backed Celery broker. The worker calls the ML service's
 `/analyze-photo` endpoint for every photo that still has no embedding, then
 stores the room category, brightness, quality signals and 576-dimension vector.
-The "Photos analysées" column shows how many photos are complete.
+The "Photos analysées" column shows how many photos are complete. The same job
+also writes an AI-generated description into `Building.description` when the
+field is empty, using photo captions and the landlord's language.
 
 To re-run analysis for pending photos, select one or more buildings in
 `/admin/buildings/building/` and choose **Lancer l'analyse ML via Celery/Redis**.
-If Redis or the worker is unavailable, the building is still saved and Django
-Admin displays a warning inviting you to rerun the action later.
+Choose **Régénérer la description via le service ML** to overwrite an existing
+description. If Redis or the worker is unavailable, the building is still saved
+and Django Admin displays a warning inviting you to rerun the action later.
 
 Keep the worker running while using the admin flow:
 
