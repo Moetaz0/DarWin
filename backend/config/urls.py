@@ -14,9 +14,15 @@ Including another URLconf
     1. Import the include() function: from django.urls import include, path
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
+import os
+
 from django.contrib import admin
+from django.conf import settings
+from django.conf.urls.static import static
 from django.http import JsonResponse
 from django.urls import include, path
+
+from .media import stored_media
 
 
 def health_check(request):
@@ -27,4 +33,10 @@ urlpatterns = [
     path('', health_check, name='health-check'),
     path('admin/', admin.site.urls),
     path('api/', include('users.urls')),
+    path('api/', include('buildings.urls')),
+    path('api/messages/', include('messaging.urls')),
+    path("media-proxy/", stored_media, name="stored-media"),
 ]
+
+if settings.DEBUG and os.getenv("DARWIN_USE_MINIO", "false").lower() != "true":
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

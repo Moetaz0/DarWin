@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>{% if action == "verify" %}Verify your DarWin email{% else %}Reset your DarWin password{% endif %}</title>
+  </head>
+  <body style="margin:0; padding:0; background:#f3f6fb; color:#152641; font-family:Arial,Helvetica,sans-serif;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f3f6fb; padding:32px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px; overflow:hidden; border-radius:20px; background:#ffffff; box-shadow:0 12px 36px rgba(18,35,63,.10);">
+            <tr>
+              <td style="padding:30px 36px; background:#12233f;">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                  <tr>
+                    <td style="font-size:24px; font-weight:700; letter-spacing:-.5px; color:#ffffff;">
+                      Dar<span style="color:#8db6f2;">Win</span>
+                    </td>
+                    <td align="right" style="font-size:11px; font-weight:700; letter-spacing:2px; color:#b8c9e2;">
+                      FIND YOUR PLACE
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:42px 36px 20px;">
+                <div style="display:inline-block; padding:8px 12px; border-radius:999px; background:#edf4ff; color:#1d4e9e; font-size:11px; font-weight:700; letter-spacing:1.5px;">
+                  {% if action == "verify" %}WELCOME TO DARWIN{% else %}ACCOUNT SECURITY{% endif %}
+                </div>
+                <h1 style="margin:22px 0 12px; color:#152641; font-size:30px; line-height:1.2; letter-spacing:-.7px;">
+                  {% if action == "verify" %}Let’s verify your email{% else %}A fresh start for your password{% endif %}
+                </h1>
+                <p style="margin:0; color:#53647d; font-size:16px; line-height:1.7;">
+                  Hi {{ username }},<br>
+                  {% if action == "verify" %}
+                    One quick step and you’re ready to discover your next place. Confirm this email address to activate your DarWin account.
+                  {% else %}
+                    We received a request to change your DarWin password. Use the secure button below to choose a new one.
+                  {% endif %}
+                </p>
+                <table role="presentation" cellspacing="0" cellpadding="0" style="margin:28px 0 22px;">
+                  <tr>
+                    <td align="center" style="border-radius:12px; background:#1d4e9e;">
+                      <a href="{{ url }}" style="display:inline-block; padding:15px 24px; border-radius:12px; color:#ffffff; font-size:15px; font-weight:700; text-decoration:none;">
+                        {% if action == "verify" %}Verify my email{% else %}Reset my password{% endif %}
+                      </a>
+                    </td>
+                  </tr>
+                </table>
+                <p style="margin:0 0 8px; color:#718096; font-size:13px; line-height:1.6;">
+                  {% if action == "verify" %}
+                    This verification link can only be used once.
+                  {% else %}
+                    If you didn’t request a password reset, you can safely ignore this email.
+                  {% endif %}
+                </p>
+                <p style="margin:0; color:#718096; font-size:12px; line-height:1.6;">
+                  Button not working? Copy and paste this link into your browser:
+                </p>
+                <p style="margin:8px 0 0; overflow-wrap:anywhere; color:#1d4e9e; font-size:12px; line-height:1.6;">
+                  <a href="{{ url }}" style="color:#1d4e9e;">{{ url }}</a>
+                </p>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:22px 36px 28px; border-top:1px solid #e8edf4; color:#8190a5; font-size:12px; line-height:1.6;">
+                Made for finding a place that feels like yours.<br>
+                <strong style="color:#53647d;">The DarWin team</strong>
+                <div style="margin-top:14px;">This is an automated account email. Please don’t reply to this message.</div>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>
