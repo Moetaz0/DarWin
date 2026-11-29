@@ -6,8 +6,8 @@ from channels.layers import get_channel_layer
 from django.db import transaction
 from django.utils import timezone
 
-from .models import AssistantMessage
-from .services import ask_local_assistant
+from .models import AssistantMessage, Building
+from .services import ask_local_assistant, ensure_photo_embedding
 
 logger = logging.getLogger(__name__)
 
@@ -107,3 +107,55 @@ def generate_assistant_reply(assistant_message_id):
 
     _broadcast_assistant_message(assistant_message)
     return assistant_message.status
+
+
+@shared_task(acks_late=True, reject_on_worker_lost=True)
+def analyze_building_photos(building_id):
+    """Analyse les photos en attente d'un bâtiment via le service ML.
+
+    La tâche est exécutée par le worker Celery branché sur Redis. Elle reprend
+    uniquement les photos sans vecteur afin d'être idempotente et de pouvoir
+    être relancée depuis l'administration Django.
+    """
+    try:
+        building = Building.objects.get(pk=building_id)
+    except Building.DoesNotExist:
+        logger.warning(
+            "Building %s no longer exists; skipping ML analysis.",
+            building_id,
+        )
+        return {
+            "building_id": building_id,
+            "status": "missing",
+            "analyzed": 0,
+            "failed": 0,
+        }
+
+    analyzed = 0
+    failed = 0
+    for photo in building.photos.filter(embedding__isnull=True):
+        try:
+            ensure_photo_embedding(photo)
+        except Exception:
+            failed += 1
+            logger.exception(
+                "ML analysis failed for photo %s of building %s.",
+                photo.pk,
+                building_id,
+            )
+            continue
+        analyzed += 1
+
+    summary = {
+        "building_id": building_id,
+        "status": "completed",
+        "analyzed": analyzed,
+        "failed": failed,
+    }
+    logger.info(
+        "ML analysis for building %s finished: %d analyzed, %d failed.",
+        building_id,
+        analyzed,
+        failed,
+    )
+    return summary

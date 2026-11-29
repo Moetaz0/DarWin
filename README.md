@@ -80,6 +80,31 @@ ignored. Photos must be JPEG, PNG, WebP, or GIF and are limited to 10 MB each.
 To add photos, send them in an update request. To remove existing photos,
 include one or more `remove_photo_ids` fields in a `PATCH` request.
 
+## Django admin: queue ML analysis for a building
+
+A superuser can create a building at `/admin/buildings/building/add/`. Saving a
+new building automatically queues `buildings.tasks.analyze_building_photos` on
+the Redis-backed Celery broker. The worker calls the ML service's
+`/analyze-photo` endpoint for every photo that still has no embedding, then
+stores the room category, brightness, quality signals and 576-dimension vector.
+The "Photos analysées" column shows how many photos are complete.
+
+To re-run analysis for pending photos, select one or more buildings in
+`/admin/buildings/building/` and choose **Lancer l'analyse ML via Celery/Redis**.
+If Redis or the worker is unavailable, the building is still saved and Django
+Admin displays a warning inviting you to rerun the action later.
+
+Keep the worker running while using the admin flow:
+
+```powershell
+docker compose up -d redis celery-worker
+docker compose logs -f celery-worker
+```
+
+When running Django outside Compose, keep Redis running and start the worker as
+described in the assistant section below. The ML service must be reachable at
+`DARWIN_ML_SERVICE_URL` (default `http://127.0.0.1:8001`).
+
 ## Real-time messaging
 
 The backend runs through Daphne (ASGI) to support HTTP and WebSocket traffic.

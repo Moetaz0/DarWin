@@ -2,19 +2,27 @@ import hashlib
 import json
 import tempfile
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import URLError
 
 from channels.layers import get_channel_layer
 from channels.testing import WebsocketCommunicator
+from django.contrib import admin, messages
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from django.test import (
+    RequestFactory,
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+)
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from config.asgi import application
 from users.models import User
 
+from .admin import BuildingAdmin
 from .models import AssistantConversation, AssistantMessage, Building, BuildingPhoto
 from .services import (
     PhotoAnalysisUnavailable,
@@ -22,7 +30,7 @@ from .services import (
     ask_local_assistant,
     describe_room_with_local_model,
 )
-from .tasks import generate_assistant_reply
+from .tasks import analyze_building_photos, generate_assistant_reply
 
 TEST_EMBEDDING = [1.0] + [0.0] * 575
 
@@ -719,6 +727,172 @@ class AssistantReplyTaskTests(TestCase):
         assistant_message.refresh_from_db()
         self.assertEqual(assistant_message.status, AssistantMessage.Status.FAILED)
         broadcast.assert_called_once()
+
+
+class BuildingMlTaskTests(TestCase):
+    def setUp(self):
+        self.landlord = User.objects.create_user(
+            username="ml_task_landlord",
+            email="ml_task_landlord@example.com",
+            password="secure-pass-123",
+        )
+        self.building = Building.objects.create(
+            landlord=self.landlord,
+            title="Building awaiting ML",
+            address="1 ML Street",
+            latitude="36.806500",
+            longitude="10.181500",
+        )
+
+    def test_task_analyzes_only_photos_without_embedding(self):
+        pending = BuildingPhoto.objects.create(
+            building=self.building,
+            sha256="c" * 64,
+            storage_key="buildings/pending.png",
+            original_name="pending.png",
+            content_type="image/png",
+        )
+        BuildingPhoto.objects.create(
+            building=self.building,
+            sha256="d" * 64,
+            storage_key="buildings/done.png",
+            original_name="done.png",
+            content_type="image/png",
+            embedding=TEST_EMBEDDING,
+        )
+
+        with patch("buildings.tasks.ensure_photo_embedding") as ensure:
+            result = analyze_building_photos.run(self.building.pk)
+
+        ensure.assert_called_once()
+        self.assertEqual(ensure.call_args.args[0].pk, pending.pk)
+        self.assertEqual(
+            result,
+            {
+                "building_id": self.building.pk,
+                "status": "completed",
+                "analyzed": 1,
+                "failed": 0,
+            },
+        )
+
+    def test_task_reports_failed_photo_without_breaking_the_batch(self):
+        BuildingPhoto.objects.create(
+            building=self.building,
+            sha256="e" * 64,
+            storage_key="buildings/broken.png",
+            original_name="broken.png",
+            content_type="image/png",
+        )
+
+        with patch(
+            "buildings.tasks.ensure_photo_embedding",
+            side_effect=RuntimeError("ml offline"),
+        ):
+            result = analyze_building_photos.run(self.building.pk)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["analyzed"], 0)
+        self.assertEqual(result["failed"], 1)
+
+    def test_task_handles_deleted_building(self):
+        result = analyze_building_photos.run(999_999)
+
+        self.assertEqual(result["status"], "missing")
+        self.assertEqual(result["analyzed"], 0)
+
+
+class BuildingAdminMlTests(TestCase):
+    def setUp(self):
+        self.building_admin = BuildingAdmin(Building, admin.site)
+        self.request = RequestFactory().post("/admin/buildings/building/add/")
+        self.request.user = User.objects.create_superuser(
+            username="ml_admin",
+            email="ml_admin@example.com",
+            password="secure-pass-123",
+        )
+        self.landlord = User.objects.create_user(
+            username="ml_admin_landlord",
+            email="ml_admin_landlord@example.com",
+            password="secure-pass-123",
+        )
+
+    def _new_building(self, title="Admin building"):
+        return Building(
+            landlord=self.landlord,
+            title=title,
+            address="2 ML Street",
+            latitude="36.806500",
+            longitude="10.181500",
+        )
+
+    def test_creating_a_building_queues_ml_analysis(self):
+        building = self._new_building()
+
+        with (
+            patch.object(self.building_admin, "message_user") as message_user,
+            patch("buildings.admin.analyze_building_photos.delay") as delay,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.building_admin.save_model(self.request, building, None, False)
+
+        delay.assert_called_once_with(building.pk)
+        message_user.assert_called_once()
+
+    def test_updating_a_building_does_not_queue_again(self):
+        building = self._new_building()
+        building.save()
+
+        with (
+            patch.object(self.building_admin, "message_user") as message_user,
+            patch("buildings.admin.analyze_building_photos.delay") as delay,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            building.title = "Updated by admin"
+            self.building_admin.save_model(self.request, building, None, True)
+
+        delay.assert_not_called()
+        message_user.assert_not_called()
+
+    def test_admin_action_queues_each_selected_building(self):
+        first = self._new_building("First")
+        first.save()
+        second = self._new_building("Second")
+        second.save()
+
+        with (
+            patch.object(self.building_admin, "message_user") as message_user,
+            patch("buildings.admin.analyze_building_photos.delay") as delay,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.building_admin.queue_ml_analysis(
+                self.request,
+                Building.objects.filter(pk__in=[first.pk, second.pk]),
+            )
+
+        delay.assert_has_calls([call(first.pk), call(second.pk)], any_order=True)
+        message_user.assert_called_once()
+        self.assertEqual(message_user.call_args.args[2], messages.SUCCESS)
+
+    def test_admin_action_warns_when_redis_is_unavailable(self):
+        building = self._new_building()
+        building.save()
+
+        with (
+            patch.object(self.building_admin, "message_user") as message_user,
+            patch(
+                "buildings.admin.analyze_building_photos.delay",
+                side_effect=RuntimeError("redis unavailable"),
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.building_admin.queue_ml_analysis(
+                self.request,
+                Building.objects.filter(pk=building.pk),
+            )
+
+        message_user.assert_called_once()
+        self.assertEqual(message_user.call_args.args[2], messages.WARNING)
 
 
 IN_MEMORY_CHANNEL_LAYERS = {
