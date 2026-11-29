@@ -3,15 +3,149 @@
 
 @theme {
   --font-sans: "Poppins", ui-sans-serif, system-ui, sans-serif;
-  --color-navy: #0b1726;
-  --color-navy-2: #11233a;
-  --color-teal: #19b5a5;
-  --color-sand: #f4efe6;
-  --color-cyan: #67e8f9;
+
+  /* Direction A: Sidi Bou Said (blue and white) */
+  --color-ink: #12233f;        /* text and dark fills on light surfaces */
+  --color-navy: #12233f;       /* dark-mode page background */
+  --color-navy-2: #1b3358;     /* dark-mode raised surface */
+  --color-brand: #8db6f2;      /* accent on DARK surfaces (light theme overrides it below) */
+  --color-brand-deep: #1d4e9e; /* accent on LIGHT surfaces: text, buttons, links */
+  --color-on-brand: #12233f;   /* text placed on bg-brand */
+  --color-sun: #e3a72f;        /* tiny warm accent, never for text */
+  --color-mist: #f6f8fb;       /* page background */
+  --color-tint: #d6e3f5;       /* soft blue fills */
+  --color-line: #dce3ee;       /* hairlines and borders */
+  --color-muted: #4a5a73;      /* secondary text */
+  --color-teal: #8db6f2;       /* legacy accent alias */
+  --color-sand: #0f1f38;       /* legacy surface alias */
 }
 
 body { @apply bg-navy text-white font-sans antialiased; }
+html { scrollbar-width: none; }
+html::-webkit-scrollbar { display: none; }
+body { overflow-x: hidden; }
+
+.app-loader {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: grid;
+  place-items: center;
+  background: var(--color-navy);
+}
+
+.light-theme .app-loader {
+  background: var(--color-mist);
+}
+
+.app-loader-card {
+  display: grid;
+  justify-items: center;
+  gap: 1.5rem;
+  animation: loader-breathe 1.8s ease-in-out infinite;
+}
+
+.app-loader-logo {
+  width: min(13rem, 55vw);
+  height: auto;
+  object-fit: contain;
+}
+
+.app-loader-spinner {
+  width: 2rem;
+  height: 2rem;
+  border: 2px solid color-mix(in srgb, var(--color-brand) 28%, transparent);
+  border-top-color: var(--color-brand);
+  border-radius: 9999px;
+  animation: loader-spin .8s linear infinite;
+}
+
+.loader-enter-active,
+.loader-leave-active {
+  transition: opacity .25s ease;
+}
+
+.loader-enter-from,
+.loader-leave-to {
+  opacity: 0;
+}
+
+@keyframes loader-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes loader-breathe {
+  0%, 100% { transform: scale(.98); opacity: .88; }
+  50% { transform: scale(1); opacity: 1; }
+}
+
 .btn { @apply inline-flex items-center justify-center rounded-full px-5 py-2.5 text-sm font-medium transition; }
-.btn-teal { @apply bg-teal text-white hover:brightness-110; }
+.btn-teal { background-color: var(--color-teal); color: var(--color-on-brand); font-weight: 600; }
+.btn-teal:hover { filter: brightness(1.1); }
+.btn-brand { @apply bg-brand font-semibold hover:brightness-110; color: var(--color-on-brand); }
 .btn-ghost { @apply border border-white/20 text-white hover:bg-white/10; }
-.input { @apply w-full rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm outline-none placeholder:text-white/40 focus:border-teal; }
+.input { @apply w-full rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm outline-none placeholder:text-white/40 focus:border-brand; }
+
+.scroll-progress-track { @apply fixed left-0 right-0 z-50 h-0.5 bg-white/10; top: 69px; }
+.scroll-progress-bar { @apply h-full bg-brand shadow-[0_0_10px_var(--color-brand)] transition-[width] duration-100; }
+.nav-icon-button { @apply grid h-9 w-9 place-items-center rounded-full border border-white/10 bg-white/5 text-white/75 transition hover:border-brand/50 hover:bg-brand/10 hover:text-brand; }
+.nav-dropdown { @apply absolute top-11 z-50 min-w-36 overflow-hidden rounded-xl border border-white/10 bg-navy p-1 shadow-2xl; }
+.nav-dropdown-item { @apply block w-full rounded-lg px-3 py-2 text-left text-xs text-white/70 transition hover:bg-white/10 hover:text-white; }
+.back-to-top { @apply fixed bottom-6 right-5 z-40 grid h-11 w-11 place-items-center rounded-full bg-brand text-xl shadow-lg shadow-brand/30 transition hover:-translate-y-1 hover:brightness-110; color: var(--color-on-brand); }
+
+.glass { @apply border border-white/15 bg-white/10 backdrop-blur-xl; }
+.eyebrow { @apply text-xs font-semibold uppercase tracking-[0.22em]; }
+
+/* ---- Light theme (the default look): add class "light-theme" to <html> ---- */
+.light-theme { --color-brand: #1d4e9e; --color-on-brand: #ffffff; }
+.light-theme { --color-teal: #1d4e9e; --color-sand: #f6f8fb; }
+.light-theme body { @apply bg-mist text-ink; }
+.light-theme .border-white\/10, .light-theme .border-white\/5 { border-color: rgba(18, 35, 63, .12); }
+.light-theme .nav-dropdown { background-color: #ffffff; border-color: rgba(18, 35, 63, .12); }
+.light-theme .nav-dropdown-item { color: rgba(18, 35, 63, .7); }
+.light-theme .nav-icon-button { color: rgba(18, 35, 63, .7); border-color: rgba(18, 35, 63, .12); background-color: rgba(18, 35, 63, .04); }
+.light-theme .keep-dark .border-white\/10, .light-theme .keep-dark .border-white\/20 { border-color: rgba(255, 255, 255, .2); }
+
+/* A block that must stay dark in the light theme (white text on a dark fill): add class "keep-dark" */
+.keep-dark { --color-brand: #8db6f2; --color-on-brand: #12233f; }
+.light-theme .keep-dark .text-white { color: #ffffff; }
+.light-theme .keep-dark .text-white\/70 { color: rgba(255, 255, 255, .7); }
+.light-theme .keep-dark .text-white\/50 { color: rgba(255, 255, 255, .5); }
+/* Shared classes that were still dark-only in the light theme */
+.light-theme .btn-ghost { border-color: rgba(18, 35, 63, .2); color: #12233f; }
+.light-theme .btn-ghost:hover { background-color: rgba(18, 35, 63, .06); }
+.light-theme .input { background-color: #ffffff; border-color: #dce3ee; color: #12233f; }
+.light-theme .input::placeholder { color: #4a5a73; }
+.light-theme .input:focus { border-color: #1d4e9e; }
+
+/* Dark-mode compatibility for semantic utilities used by the views. */
+:root:not(.light-theme) .bg-white { background-color: #162a48; }
+:root:not(.light-theme) .bg-white\/80 { background-color: rgba(22, 42, 72, .88); }
+:root:not(.light-theme) .bg-mist, :root:not(.light-theme) .bg-sand { background-color: #0f1f38; }
+:root:not(.light-theme) .text-ink, :root:not(.light-theme) .text-navy { color: #f7f9fc; }
+:root:not(.light-theme) .text-navy\/65, :root:not(.light-theme) .text-navy\/60, :root:not(.light-theme) .text-navy\/55 { color: rgba(247, 249, 252, .68); }
+:root:not(.light-theme) .text-muted { color: #b7c5da; }
+:root:not(.light-theme) .border-line { border-color: rgba(255, 255, 255, .14); }
+:root:not(.light-theme) .bg-tint\/40 { background-color: rgba(141, 182, 242, .16); }
+:root:not(.light-theme) .bg-navy\/80 { background-color: rgba(18, 35, 63, .88); }
+:root:not(.light-theme) .btn-teal { background-color: var(--color-teal); color: var(--color-on-brand); }
+
+/* Keep the home page's alternating surfaces in sync with the selected theme. */
+:root:not(.light-theme) .home-page .bg-mist { background-color: #0f1f38; }
+:root:not(.light-theme) .home-page .bg-white { background-color: #162a48; }
+:root:not(.light-theme) .home-page .bg-line { background-color: rgba(255, 255, 255, .14); }
+:root:not(.light-theme) .home-page .border-white { border-color: rgba(255, 255, 255, .18); }
+:root:not(.light-theme) .home-page .bg-white\/70 { background-color: rgba(22, 42, 72, .82); }
+:root:not(.light-theme) .home-page .text-ink { color: #f7f9fc; }
+:root:not(.light-theme) .home-page .text-muted { color: #b7c5da; }
+.light-theme .home-page .bg-mist { background-color: #f6f8fb; }
+.light-theme .home-page .bg-white { background-color: #ffffff; }
+.light-theme .home-page .bg-line { background-color: #dce3ee; }
+.light-theme .home-page .text-ink { color: #12233f; }
+.light-theme .home-page .text-muted { color: #4a5a73; }
+:root:not(.light-theme) .map-overlay-control { color: #12233f; }
+/* ---- Leaflet (Explore map) ---- */
+.leaflet-container { font-family: inherit; }
+.darwin-pin { background: none; border: 0; }
+.leaflet-popup-content-wrapper { border-radius: 16px; box-shadow: 0 12px 32px rgba(18, 35, 63, .18); }
+.leaflet-popup-content { margin: 12px 14px; }
