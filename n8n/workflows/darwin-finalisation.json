@@ -1,0 +1,168 @@
+{
+  "name": "DarWin - Finalisation",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 18 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "darwin-schedule-trigger",
+      "name": "Planification",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-620, 0]
+    },
+    {
+      "parameters": {},
+      "id": "darwin-manual-trigger",
+      "name": "Test manuel",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [-620, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DARWIN_API_URL }}/auth/login/",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: $env.DARWIN_SERVICE_EMAIL, password: $env.DARWIN_SERVICE_PASSWORD }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "darwin-login",
+      "name": "Connexion API DarWin",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-360, 90]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.DARWIN_API_URL }}/buildings/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.access }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "darwin-list-buildings",
+      "name": "Lister les annonces",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-100, 90]
+    },
+    {
+      "parameters": {
+        "jsCode": "const buildings = $input.all().flatMap((item) => Array.isArray(item.json) ? item.json : [item.json]);\nconst missing = buildings.filter((building) => !String(building.description || '').trim());\nreturn [{\n  json: {\n    total: buildings.length,\n    missingDescription: missing.length,\n    sample: missing.slice(0, 10).map((building) => ({\n      id: building.id,\n      title: building.title,\n      address: building.address\n    }))\n  }\n}];"
+      },
+      "id": "darwin-summary",
+      "name": "Résumé finalisation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [160, 90]
+    },
+    {
+      "parameters": {
+        "fromEmail": "=DarWin <{{ $env.DARWIN_FROM_EMAIL }}>",
+        "toEmail": "={{ $env.DARWIN_ADMIN_EMAIL }}",
+        "subject": "=DarWin - {{ $json.missingDescription }} description(s) manquante(s) sur {{ $json.total }} annonce(s)",
+        "text": "=Rapport de finalisation DarWin.\n\nAnnonces : {{ $json.total }}\nSans description IA : {{ $json.missingDescription }}\n\nPremières annonces concernées :\n{{ JSON.stringify($json.sample, null, 2) }}",
+        "options": {}
+      },
+      "id": "darwin-admin-email",
+      "name": "Rapport admin",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [420, 90]
+    }
+  ],
+  "connections": {
+    "Planification": {
+      "main": [
+        [
+          {
+            "node": "Connexion API DarWin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Test manuel": {
+      "main": [
+        [
+          {
+            "node": "Connexion API DarWin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Connexion API DarWin": {
+      "main": [
+        [
+          {
+            "node": "Lister les annonces",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lister les annonces": {
+      "main": [
+        [
+          {
+            "node": "Résumé finalisation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Résumé finalisation": {
+      "main": [
+        [
+          {
+            "node": "Rapport admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "darwin-finalisation-v1",
+  "meta": {
+    "instanceId": "darwin-pfe"
+  },
+  "tags": []
+}
