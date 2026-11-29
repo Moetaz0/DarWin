@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Runtime-only files
+tmp_uploads/*
+!tmp_uploads/.gitkeep
+
+# Local model and dataset outputs
+models/*.pth
+models/*.csv
+models/*.json
+!models/*_report.json
+
+# Generated dataset and 3D reconstruction artifacts
+dataset/raw/
+dataset/splits.csv
+outputs/reconstructions/
